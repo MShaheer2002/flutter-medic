@@ -1,7 +1,7 @@
 {
   "name": "flutter-medic",
   "version": "0.2.0",
-  "description": "MCP orchestration layer that lets AI coding agents autonomously investigate, reproduce, and report bugs in Flutter apps on real devices.",
+  "description": "MCP server that lets AI coding agents (Claude Code, Cursor, Gemini CLI, Codex) drive, test and debug Flutter apps on Android and iOS: evidence-first (widget tree, errors, logs, network), reproduces bugs 3x before reporting, redacts secrets, verifies fixes, and runs several apps at once (driver + rider).",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -12,12 +12,20 @@
     "!dist/**/*.test.*"
   ],
   "keywords": [
+    "ai-agent",
+    "ai-testing",
+    "android",
+    "claude",
+    "claude-code",
+    "cursor",
+    "debugging",
+    "e2e",
     "flutter",
+    "flutter-testing",
+    "ios",
     "mcp",
     "model-context-protocol",
-    "claude",
-    "ai-agent",
-    "debugging",
+    "multi-device",
     "qa"
   ],
   "license": "MIT",

@@ -3,6 +3,8 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { WHATS_NEW } from "./instructions.js";
+import { VERSION } from "./version.js";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -347,6 +349,9 @@ export async function runInit(projectPath: string = process.cwd(), flags: InitFl
   }
 
   if (anyRegistered) {
+    console.log(`\nWhat's new in flutter-medic ${VERSION}:`);
+    for (const line of WHATS_NEW) console.log(`  - ${line}`);
     console.log("\nRestart your AI agent — new MCP tools only appear after a fresh session starts.");
+    console.log('Then try: "Use flutter-medic to launch my app and check that <the feature> works."');
   }
 }

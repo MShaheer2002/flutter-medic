@@ -27,6 +27,7 @@ A large reliability and capability release. See `doc/025-fix-plan.md` for what w
 
 ### Added
 
+- **The server tells the agent how to use it.** On connect it sends instructions (workflow, the `sessionId` rule, flows across apps, evidence and redaction, limits, and what changed in this version); a test fails if a tool is missing from them. `init` now ends by printing what is new.
 - `launch_app` / `investigate`: `target`, `dartDefineFromFile`, `flavor`, `launchTimeoutSeconds`.
 - **Several apps at once**: `sessionId`, `attach_app`, `list_sessions`, `observe_all`, `reproduce_flow`, `wait_for` steps; one app per device; builds run one at a time.
 - `observe` returns `appLog` (what the app printed) and only new network requests; `device_screenshot`; real image screenshots; `enter_text` finds unkeyed fields by label, type or coordinates and refuses non-fields.

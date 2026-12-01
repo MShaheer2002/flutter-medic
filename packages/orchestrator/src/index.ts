@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
+import { INSTRUCTIONS } from "./instructions.js";
 import { VERSION } from "./version.js";
 import { releaseAllDeviceLocks } from "./device-lock.js";
 import { revertAll } from "./instrumentation.js";
@@ -91,7 +92,7 @@ const stepsSchema = z.array(
   }),
 );
 
-const server = new McpServer({ name: "flutter-medic", version: VERSION });
+const server = new McpServer({ name: "flutter-medic", version: VERSION }, { instructions: INSTRUCTIONS });
 
 function textResult(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
