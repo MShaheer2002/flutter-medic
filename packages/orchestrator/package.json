@@ -9,7 +9,10 @@
   },
   "files": [
     "dist",
-    "!dist/**/*.test.*"
+    "!dist/**/*.test.*",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "keywords": [
     "ai-agent",
@@ -37,7 +40,8 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "investigate": "npm run build && node dist/investigate.js",
-    "test": "tsc && node --test \"dist/**/*.test.js\""
+    "test": "tsc && node --test \"dist/**/*.test.js\"",
+    "prepack": "node -e \"const fs=require('fs');for(const f of ['README.md','LICENSE'])fs.copyFileSync('../../'+f,f)\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

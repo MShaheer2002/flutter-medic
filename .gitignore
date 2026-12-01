@@ -5,3 +5,6 @@ dist/
 fixtures/
 .dart_tool/
 pubspec.lock
+# copied from the repo root when the package is packed
+packages/orchestrator/README.md
+packages/orchestrator/LICENSE
