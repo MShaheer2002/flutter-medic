@@ -11,60 +11,53 @@ you tell your AI agent:
 Make sure users can log in and reach a fully loaded dashboard. If something's wrong, find it.
 ```
 
-flutter-medic is an MCP orchestration layer that sits between your AI coding agent (Claude Code, and — per its own MCP standard — any other MCP-compatible agent) and the existing free/open-source Flutter tooling (Dart MCP, Marionette MCP). It plans the investigation, drives the app on a real device or simulator, correlates UI state with logs and network traffic — including real response body content, not just status codes — reproduces failures multiple times to rule out flakiness, and hands back a structured, evidence-backed diagnosis. Pair it with a coding agent and it closes the loop further: apply a fix, then automatically re-verify it against the same running app.
+flutter-medic is an MCP orchestration layer that sits between your AI coding agent (Claude Code, and — per its own MCP standard — any other MCP-compatible agent) and the existing free/open-source Flutter tooling (Dart MCP, Marionette MCP). It drives the app on a simulator, emulator or device, correlates UI state with logs and network traffic, reproduces failures three times to rule out flakiness, and hands back a structured, evidence-backed diagnosis. Paired with a coding agent it closes the loop: apply a fix, then re-verify it against the same running app.
+
+It can run **several apps at once** — a driver and a rider on two devices, say — and test a scenario that spans them.
 
 ## Status
 
-**Built and live-verified end to end**, on both Android and iOS — confirmed working against real devices and simulators, not just unit-tested. See [`doc/`](./doc) for the full build log, every decision, and every live-verification result. **Published on npm** — see [Installing](#installing).
+Built and live-verified end to end on **iOS simulators**, including two apps at once. **Android** is covered by unit tests and one live session; its device-control commands, back button, screenshots, permission dialogs and cleanup have not been run on a device yet. See [`doc/`](./doc) for the build log, every decision, and every live-verification result — [`doc/025-fix-plan.md`](./doc/025-fix-plan.md) states exactly what was and was not run on a device.
 
 ## What it can actually do
 
-- **Run and drive the app itself** — launch on a real device, simulator, or emulator; navigate by tapping, typing, swiping, scrolling, pinch-zooming, long-pressing, going back — the same interactions a human tester would perform, driven autonomously from a plain-language goal.
-- **Investigate on its own** — given a goal like *"log in and make sure the dashboard loads,"* it plans the steps itself, explores the app, and figures out what's broken without being told where to look first.
-- **Gather real evidence, not guesses** — the actual widget tree, runtime exceptions, native device logs, and real network traffic (including full request/response bodies, not just status codes) — cross-referenced into one timeline.
-- **Prove it's a real bug** — reproduces the failure multiple times before reporting anything, so a one-off flake never gets reported as a confirmed defect.
-- **Hand off to a coding agent to fix it** — and then automatically re-run the same steps to confirm the fix actually worked, instead of just trusting the diff.
-- **Dig deeper when the evidence isn't enough** — temporarily insert debug logging into the app's own source, rerun, read the result, then clean up automatically.
-- **Cross-check independently** — hit an API endpoint directly, outside the app's own network stack, to tell apart "the backend is wrong" from "the app is calling it wrong."
-
-## Why
-
-Flutter developers have `integration_test`, Patrol, DevTools, crash reporting, and AI coding assistants — but nothing that closes the loop from "something is broken" to "here is proof of what's wrong and why." AI agents can already edit code; they have no reliable, evidence-based way to see what a running mobile app is actually doing.
+- **Run and drive the app** — launch it (with your entry file, `--dart-define-from-file` and flavor), tap, type, swipe, scroll, pinch, go back, take screenshots, tap native dialogs.
+- **Gather real evidence** — widget tree, runtime exceptions, native logs, what the app printed (`print`/`debugPrint`), and HTTP traffic, cross-referenced into one timeline.
+- **Prove it's a real bug** — reproduces a failure three times (restarting before every run) before calling it confirmed.
+- **Test across apps** — one ordered scenario over several apps, with `wait_for` between them ("the rider books, the driver sees it").
+- **Hand off to a coding agent and verify the fix** on the same running app.
+- **Control the device** — GPS location and routes, network on/off, background/foreground, lock screen.
+- **Dig deeper** — temporarily insert debug prints into your source (always reverted), or call an endpoint independently of the app.
 
 ## How it works
 
-flutter-medic doesn't rebuild the interaction layer — it builds the reasoning, evidence, and reproduction layer on top of tools that already do that well:
-
 | Layer | Role |
 |---|---|
-| **Dart MCP** (official) | Project context, VM service / DTD connection, hot reload |
-| **Marionette MCP** | Tap, type, scroll, screenshot, widget tree inspection |
-| **flutter-medic (this project)** | Session state across an investigation, log capture & correlation, reproduction logic, evidence bundling, root-cause correlation, fix-and-verify loop |
+| **Dart MCP** (official) | Runtime errors and the HTTP profile, through the app's VM service |
+| **Marionette MCP** | Tap, type, scroll, screenshot, widget tree |
+| **flutter-medic** | Sessions, evidence capture and redaction, reproduction, flows across apps, fix-and-verify, device control |
 
-The orchestrator is simultaneously an MCP server (to your AI client) and an MCP client (to Dart MCP and Marionette MCP, which it spawns itself). Your AI agent only ever sees `flutter-medic` in its own MCP config — the underlying tools are internal implementation detail, never registered separately.
-
-## Core principles
-
-- **Evidence over claims** — never "I think this is a bug," always "observed X, expected Y, reproduced N times, here is the evidence."
-- **Reproduction before reporting** — a single failed run isn't a bug report; a threshold of consistent, repeated failures is.
-- **Correlate, don't guess** — widget tree, network (including real response bodies), logs, and navigation history are combined into one root-cause hypothesis, not reported as disconnected facts.
-- **Verify the fix, not just the claim** — after a coding agent edits code, the same reproduction steps re-run to confirm the fix actually holds.
+The orchestrator is an MCP server to your agent and an MCP client to Dart MCP and Marionette, which it starts itself. Your agent only ever sees `flutter-medic`.
 
 ## Installing
 
-From inside the Flutter project you want to investigate:
+Check the machine first:
+
+```sh
+npx flutter-medic doctor
+```
+
+It lists what is missing (Flutter, Dart 3.9+, Marionette, adb, simulators, idb) and how to fix it. Run it from your app's folder to also check the bridge.
+
+Then, from inside the Flutter project:
 
 ```sh
 npx flutter-medic init
 ```
 
-No cloning this repo, no manually picking the right registration command — `init` detects the project and which of Claude Code / Gemini CLI / Codex CLI / Cursor you have installed. Found just one? Registers automatically. Found more than one? Asks which to register with.
+`init` detects the project and which of Claude Code / Gemini CLI / Codex CLI / Cursor you have. With one agent it registers automatically. With several it asks which — or pass `--agent=claude` (repeatable) or `--all`; it refuses to guess when there is nothing to ask. Claude Code scopes the registration to the project directory, so run `init` once per app; the others register globally.
 
-**One thing worth knowing**: Claude Code scopes the registration to the exact project directory `init` was run from — working across multiple Flutter apps means running `npx flutter-medic init` once in each one. Gemini CLI, Codex CLI, and Cursor register globally instead — once is enough, ever, for those three.
-
-Then **restart your agent** — a newly registered MCP server's tools only appear after a fresh session starts (Cursor's the one exception; it picks up config changes live).
-
-`init` also wires the app itself: installs the device bridge tooling, adds `flutter_medic_bridge` to `pubspec.yaml`, and patches `lib/main.dart` to initialize it — automatically, when it can recognize a plain `WidgetsFlutterBinding.ensureInitialized();` line to replace. If your `main.dart` doesn't match that shape, `init` tells you so and you wire it in by hand instead:
+It also wires the app: installs Marionette (`marionette_mcp ^0.7.0`), adds `flutter_medic_bridge: ^0.1.2` to `pubspec.yaml` (upgrading an older version) and patches `lib/main.dart` when it finds a plain `WidgetsFlutterBinding.ensureInitialized();`. Otherwise it tells you, and you wire it by hand:
 
 ```dart
 import 'package:flutter/foundation.dart';
@@ -80,44 +73,104 @@ void main() {
 }
 ```
 
-**Prerequisites, before `init` will find anything to investigate:**
-- Flutter SDK, with Dart 3.9+ (ships `dart mcp-server` — flutter-medic spawns it internally, nothing to install separately)
-- A physical Android device (USB debugging on) **or** a booted iOS Simulator **or** an Android emulator
-- For `tap_native` on iOS only: [`idb`](https://github.com/facebook/idb) on PATH, plus `idb_companion` (`brew install facebook/fb/idb-companion`, `pip install fb-idb`) — everything else works without it.
+If your bridge lives in a separate entry file (e.g. `dev/main_bridge.dart`), pass it as `target` when launching.
 
-From there, just ask your agent to investigate — e.g. *"Use flutter-medic to launch my app, log in, and find out why the tasks aren't showing on Home."*
+**Restart your agent** afterwards: new MCP tools appear only in a fresh session.
 
-**Building from source instead** (contributing, or testing a local change):
+**Prerequisites:** Flutter with Dart 3.9+; an Android emulator or device (USB debugging) **or** a booted iOS Simulator. For `tap_native` and `lock_screen` on iOS only: [`idb`](https://github.com/facebook/idb) (`pipx install fb-idb`) and `brew install facebook/fb/idb-companion`.
+
+**Building from source** (contributing, or testing a local change):
 ```sh
 git clone https://github.com/MShaheer2002/flutter-medic.git
 cd flutter-medic
 npm install
 npm run build --workspace=packages/orchestrator
+npm test --workspace=packages/orchestrator
 claude mcp add flutter-medic -s local -- node "$(pwd)/packages/orchestrator/dist/index.js"
 ```
 
+## A first session
+
+> Use flutter-medic to launch my app with target `dev/main_bridge.dart` and dartDefineFromFile `dev/env.json`, log in as the test user, and find out why the tasks aren't showing on Home.
+
+## Driving several apps at once
+
+One session per app, one app per device. Give each a name:
+
+> Launch the app twice: `driver` on the Pixel emulator and `rider` on the iPhone simulator. Rider books a trip, then check the driver sees it.
+
+- Every session tool takes `sessionId` — optional while one session is open, **required** with several (it never guesses).
+- `list_sessions` shows what is open; `close_app` takes a `sessionId`, or `all: true`.
+- `attach_app` connects to an app you already started with `flutter run`; closing it leaves your app running.
+- `observe_all` observes every session at once, plus one timeline of their logs and requests on a single clock.
+- `reproduce_flow` runs an ordered scenario across sessions three times, restarting every app before each run. Use `wait_for` to wait for something to appear in another app. Confirmed means the same finding, in the same app, in every run.
+- Builds run one after another; a second agent window cannot take a device that is in use. Backend state (an open ride) is **not** reset between runs: end your flow in a clean state.
+- After editing shared code, `hot_reload` in **each** session.
+
 ## Tool surface
 
-One self-contained tool for a known investigation, plus a granular toolkit for open-ended exploration:
+| Group | Tools |
+|---|---|
+| Sessions | `launch_app`, `attach_app`, `list_sessions`, `close_app` |
+| Investigate | `investigate` (self-contained), `reproduce`, `reproduce_flow`, `verify_fix`, `reset_baseline` |
+| See | `observe`, `observe_all`, `take_screenshots`, `device_screenshot`, `get_logs` |
+| Act | `tap`, `enter_text`, `double_tap`, `long_press`, `secondary_tap`, `swipe`, `pinch_zoom`, `scroll_to`, `press_key`, `press_back_button`, `tap_native` |
+| Reload | `hot_reload`, `hot_restart` |
+| Device | `set_location`, `play_route`, `stop_route`, `set_network`, `app_background`, `app_foreground`, `lock_screen` |
+| Debug aids | `instrument_code`, `revert_instrumentation`, `check_endpoint` |
 
-- **`investigate`** — give it steps + what you expect to see; it launches, reproduces 3x, and reports.
-- **Session tools** — `launch_app`, `tap`, `enter_text`, `observe`, `reproduce`, `verify_fix`, `close_app`, plus the full gesture/keyboard set (`double_tap`, `long_press`, `swipe`, `pinch_zoom`, `scroll_to`, `press_back_button`, `press_key`), `hot_reload`/`hot_restart`, `take_screenshots`, `get_logs`.
-- **Debugging aids** — `instrument_code`/`revert_instrumentation` (temporary debug logging, always reverted), `check_endpoint` (independent HTTP request, outside the app's own network stack).
-- **`tap_native`** — taps a native OS element (permission prompt, system sign-in sheet) outside the Flutter widget tree entirely, by visible text/label. Works on Android (`adb`/`uiautomator`) and iOS (`idb`) — no target-app changes needed. Can't reach content rendered inside a web view (e.g. the account picker inside an OAuth flow) — that's a platform limitation on both OSes, not something this tool can work around.
+Targets are `key` (ValueKey), `identifier` (Semantics), `text`, `type` or `coordinates` — exactly one. `enter_text` also finds an unkeyed field by its label and refuses anything that is not a text field.
 
-`observe`/`reproduce`/`investigate` all return raw evidence (widget tree, runtime errors, native log, real network request/response bodies) plus a human-readable `report` — judgment is left to the calling agent, not hardcoded.
+## Safety and privacy
 
-## What's not built yet
+- Local-first: everything runs on your machine, no cloud account, nothing uploaded.
+- The bridge is initialised only behind `kDebugMode` by `init`; release builds don't contain it.
+- Tokens, cookies, passwords, OTPs, phone numbers, emails and coordinates are **redacted** in network evidence, native logs, runtime errors and what the app printed — by field name and common formats, so a secret under an unusual name can get through. HTTP bodies are left out unless you ask for them (`observe` with `includeBodies`).
+- **Not redacted:** on-screen text (the widget tree) and screenshots. Test with test accounts.
+- Instrumented source is backed up to disk and restored on close, on exit, and on the next launch after a crash; a file you edited meanwhile is never overwritten.
+- `~/.flutter-medic/` holds baselines (screen text), backups and device locks, readable only by you.
 
-- **`flutter-medic doctor`** — a setup-verification command (device connection, SDK versions, tool compatibility) before a session starts.
-- **Headless CI usage** works today via the CLI directly, but wiring up an actual CI workflow is left to each project — not something this repo ships preconfigured.
+## Limits
 
-## Security & privacy
+- **Debug builds only.** The bridge is not in release builds.
+- **iOS: simulators only.** A physical iPhone is rejected with a clear message. Android: emulators and devices, but see Status.
+- Dart MCP keeps only the **newest ~2 runtime errors**: call `observe` after each action.
+- Marionette's tap by `text` ignores a field's *label*; `enter_text` handles that for you.
+- `set_network` is Android only (an iOS Simulator shares the Mac's network); `set_location` needs an Android *emulator* or an iOS Simulator.
+- `lock_screen` cannot enter a PIN. `tap_native` cannot see inside a web view.
+- Runs on a small Mac are slow: two simulators plus an emulator can exhaust 8 GB of memory.
 
-- Local-first — everything runs on your machine by default, no cloud account required.
-- The agent bridge is never included in production builds unless explicitly enabled via a build flag.
-- Passwords, tokens, and API keys are never automatically exposed to the AI model unless explicitly allowed.
-- No screenshots or logs are uploaded anywhere by default.
+## Using it in CI
+
+`investigate` also runs from the command line, headless:
+
+```sh
+npm install --save-dev flutter-medic
+node node_modules/flutter-medic/dist/investigate.js <app-path> medic.json [device-id] --ci
+```
+
+```json
+{
+  "goal": "Log in and reach the dashboard",
+  "target": "dev/main_bridge.dart",
+  "dartDefineFromFile": ["dev/env.json"],
+  "flavor": "dev",
+  "steps": [
+    { "action": "enter_text", "text": "Email", "input": "qa@example.com" },
+    { "action": "tap", "key": "login_button" },
+    { "action": "wait_for", "key": "dashboard", "timeoutMs": 15000 }
+  ],
+  "expectedElementKey": "dashboard"
+}
+```
+
+With `--ci` it exits **1 if any run saw an anomaly**, and 1 if the verdict is inconclusive (a step could not be performed). Without it, it exits 0 when a bug is confirmed — the convention for testing flutter-medic itself. Wiring this into a workflow file is up to each project.
+
+## Why
+
+Flutter developers have `integration_test`, Patrol, DevTools, crash reporting, and AI coding assistants — but nothing that closes the loop from "something is broken" to "here is proof of what's wrong and why". AI agents can already edit code; they had no reliable, evidence-based way to see what a running mobile app is actually doing.
+
+Core principles: evidence over claims; reproduce before reporting; correlate, don't guess; verify the fix, not just the claim.
 
 ## License
 

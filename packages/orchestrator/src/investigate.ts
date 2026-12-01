@@ -1,25 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-
-import { resolveDevice } from "./device-detection.js";
-import {
-  MARIONETTE_MCP_BIN,
-  connectDartMcpToApp,
-  connectStdioClient,
-  launchApp,
-  waitForVmServiceUri,
-} from "./mcp-clients.js";
-import { forceStopApp, getApplicationId } from "./platform-support.js";
-import { reproduce, type InvestigationStep } from "./reproduction.js";
+import { startApp, stopApp, type LaunchOptions } from "./app-launch.js";
+import { restoreLeftovers } from "./instrumentation.js";
+import { reproduce, type InvestigationStep, type ReproductionResult, type Verdict } from "./reproduction.js";
 import { generateReport } from "./report.js";
 
 export type { InvestigationStep };
 
-export interface InvestigateParams {
-  /** If omitted, auto-detects the single connected physical Android device. */
-  deviceId?: string;
-  /** Absolute path to the Flutter project to investigate. */
-  appPath: string;
+export interface InvestigateParams extends LaunchOptions {
   /** Human-readable description of what's being verified — carried through to the report. */
   goal: string;
   /** Interaction steps to reach the state worth observing. */
@@ -34,47 +22,33 @@ export interface EvidenceReport {
   deviceName?: string;
   reproductionCount: number;
   reproductionRuns: number;
-  verdict: "confirmed" | "not-reproduced";
+  verdict: Verdict;
   runs: import("./reproduction.js").RunResult[];
   /** Human-readable markdown summary of the findings above. */
   report: string;
 }
 
+/** Process exit code for the CLI. */
+export function exitCodeFor(verdict: Verdict, anomalousRuns: number, ci: boolean): number {
+  if (verdict === "inconclusive") return 1; // proves nothing either way
+  if (ci) return anomalousRuns > 0 ? 1 : 0; // a bug seen in only some runs is still a bug on a gate
+  return verdict === "confirmed" ? 0 : 1; // self-test convention: did we find the bug we expected?
+}
+
 export async function runInvestigation(params: InvestigateParams): Promise<EvidenceReport> {
-  const device = await resolveDevice(params.deviceId);
-
-  const appProcess = launchApp(device.id, params.appPath);
-  const vmServiceUri = await waitForVmServiceUri(appProcess);
-
-  const marionette = await connectStdioClient(MARIONETTE_MCP_BIN);
-  await marionette.callTool({ name: "connect", arguments: { uri: vmServiceUri } });
-
-  const dartMcp = await connectStdioClient("dart", ["mcp-server"]);
-  await connectDartMcpToApp(dartMcp, params.appPath);
-
-  const applicationId = await getApplicationId(device.platform, params.appPath);
-
-  const result = await reproduce(
-    marionette,
-    dartMcp,
-    device.platform,
-    device.id,
-    device.isSimulator,
-    applicationId,
-    params.appPath,
-    params.steps,
-    params.expectedElementKey,
-  );
-
-  await marionette.close();
-  await dartMcp.close();
-  appProcess.kill();
-  await forceStopApp(device.platform, device.id, device.isSimulator, applicationId);
+  restoreLeftovers(params.appPath); // from a server that died mid-instrumentation
+  const app = await startApp(params);
+  let result: ReproductionResult;
+  try {
+    result = await reproduce(app, params.steps, params.expectedElementKey);
+  } finally {
+    await stopApp(app);
+  }
 
   return {
     goal: params.goal,
-    deviceId: device.id,
-    deviceName: device.name,
+    deviceId: app.deviceId,
+    deviceName: app.deviceName,
     ...result,
     report: generateReport(result, params.goal),
   };
@@ -98,20 +72,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [appPath, configPath, deviceId] = rawArgs.filter((a) => a !== "--ci");
   if (!appPath || !configPath) {
     console.error("Usage: investigate <app-path> <config.json> [device-id] [--ci]");
-    console.error('config.json shape: { "goal": string, "steps": InvestigationStep[], "expectedElementKey"?: string }');
-    console.error("--ci: exit 1 if a bug is confirmed (CI gate). Without it, exit 0 on confirmed (self-test convention).");
+    console.error('config.json shape: { "goal": string, "steps": InvestigationStep[], "expectedElementKey"?: string, "target"?: string, "dartDefineFromFile"?: string | string[], "flavor"?: string } — see the README');
+    console.error("--ci: exit 1 if ANY run saw an anomaly, or the verdict is inconclusive (CI gate). Without it, exit 0 on confirmed (self-test convention).");
     process.exit(1);
   }
 
-  const config: Pick<InvestigateParams, "goal" | "steps" | "expectedElementKey"> = JSON.parse(
+  // May also hold target, dartDefineFromFile, flavor and launchTimeoutSeconds.
+  const config: Omit<InvestigateParams, "appPath" | "deviceId"> = JSON.parse(
     await readFile(configPath, "utf-8"),
   );
 
-  runInvestigation({ deviceId, appPath, ...config })
+  runInvestigation({ ...config, deviceId, appPath })
     .then((report) => {
       console.log(JSON.stringify(report, null, 2));
-      const confirmed = report.verdict === "confirmed";
-      process.exitCode = ci ? (confirmed ? 1 : 0) : confirmed ? 0 : 1;
+      process.exitCode = exitCodeFor(report.verdict, report.runs.filter((run) => run.anomalyDetected).length, ci);
     })
     .catch((err) => {
       console.error(err);

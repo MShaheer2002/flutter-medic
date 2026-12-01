@@ -38,22 +38,50 @@ export async function getIosBundleId(appPath: string): Promise<string> {
   return match[1];
 }
 
-/** `log show --start` wants local wall-clock time in this exact format. */
+/** Local wall-clock time with milliseconds. `log show --start` only takes whole seconds: see dropBefore. */
 export async function captureIosLogMarker(): Promise<string> {
   const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
   return (
     `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
-    `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
+    `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`
   );
 }
 
 /**
- * Simulator only. Filters on process name "Runner" — the default target
- * name Flutter's iOS scaffold generates, same class of assumption as
- * native-log.ts's hardcoded "flutter" logcat tag on the Android side.
+ * `log show --start` rounds down to the second, so entries from just before the
+ * marker come back. Drop them (an entry and its continuation lines go together).
  */
-export async function readIosLogSince(deviceId: string, isSimulator: boolean, marker: string): Promise<string> {
+export function dropBefore(log: string, marker: string): string {
+  const kept: string[] = [];
+  let keeping = true;
+  for (const line of log.split("\n")) {
+    if (IOS_ENTRY_START.test(line)) keeping = line.slice(0, marker.length) >= marker;
+    if (keeping) kept.push(line);
+  }
+  return kept.join("\n");
+}
+
+const IOS_ENTRY_START = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/;
+const IOS_ERROR = /\[ERROR:flutter|Unhandled Exception|\*\*\* Terminating app/;
+
+/**
+ * `log show` returns every line the app logged. Keep only error entries, each
+ * with its continuation lines (a stack trace) up to the next timestamp.
+ */
+export function filterIosErrors(log: string): string {
+  const entries: string[] = [];
+  for (const line of log.split("\n")) {
+    if (IOS_ENTRY_START.test(line) || entries.length === 0) entries.push(line);
+    else entries[entries.length - 1] += `\n${line}`;
+  }
+  return entries.filter((e) => IOS_ERROR.test(e)).join("\n").trim();
+}
+
+/**
+ * Simulator only.
+ */
+export async function readIosLogSince(deviceId: string, isSimulator: boolean, marker: string, pid?: number): Promise<string> {
   requireSimulator(deviceId, isSimulator, "Native log capture");
   const { stdout } = await execFileAsync("xcrun", [
     "simctl",
@@ -62,13 +90,14 @@ export async function readIosLogSince(deviceId: string, isSimulator: boolean, ma
     "log",
     "show",
     "--start",
-    marker,
+    marker.slice(0, 19),
     "--predicate",
-    'process == "Runner"',
+    // By PID: flavors rename the process, and two apps can both be "Runner".
+    pid ? `processIdentifier == ${pid}` : 'process == "Runner"',
     "--style",
     "compact",
-  ]);
-  return stdout.trim();
+  ], { maxBuffer: 64 * 1024 * 1024 });
+  return filterIosErrors(dropBefore(stdout, marker));
 }
 
 export async function forceStopIosApp(deviceId: string, isSimulator: boolean, bundleId: string): Promise<void> {

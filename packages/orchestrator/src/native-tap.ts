@@ -1,9 +1,9 @@
-import assert from "node:assert";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
 
 const execFileAsync = promisify(execFile);
+const DUMP = { maxBuffer: 64 * 1024 * 1024 };
 
 interface UiNode {
   text: string;
@@ -12,10 +12,19 @@ interface UiNode {
   clickable: boolean;
 }
 
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+function decodeEntities(value: string): string {
+  return value.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (whole, e: string) => {
+    if (!e.startsWith("#")) return ENTITIES[e] ?? whole;
+    return String.fromCodePoint(Number(e[1] === "x" ? `0${e.slice(1)}` : e.slice(1)));
+  });
+}
+
 function parseAttrs(tag: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   for (const m of tag.matchAll(/(\w[\w-]*)="([^"]*)"/g)) {
-    attrs[m[1]] = m[2];
+    attrs[m[1]] = decodeEntities(m[2]);
   }
   return attrs;
 }
@@ -40,14 +49,14 @@ interface Rect {
   y2: number;
 }
 
-function parseBounds(bounds: string): Rect | null {
+export function parseBounds(bounds: string): Rect | null {
   const m = bounds.match(/\[(\d+),(\d+)\]\[(\d+),(\d+)\]/);
   if (!m) return null;
   const [x1, y1, x2, y2] = m.slice(1).map(Number);
   return { x1, y1, x2, y2 };
 }
 
-function centerOf(bounds: string): { x: number; y: number } | null {
+export function centerOf(bounds: string): { x: number; y: number } | null {
   const r = parseBounds(bounds);
   return r && { x: Math.round((r.x1 + r.x2) / 2), y: Math.round((r.y1 + r.y2) / 2) };
 }
@@ -60,42 +69,74 @@ function area(r: Rect): number {
   return (r.x2 - r.x1) * (r.y2 - r.y1);
 }
 
-function textMatches(n: UiNode, needle: string): boolean {
-  return n.text.toLowerCase().includes(needle) || n.contentDesc.toLowerCase().includes(needle);
+const normalizeLabel = (s: string) => s.toLowerCase().replace(/[\u2018\u2019]/g, "'").trim();
+
+// "Allow" must not match "Don't allow" just because that is the only button containing it.
+const NEGATION = /\b(don't|dont|do not|never|not|deny|no)\b/;
+
+/**
+ * An exact label always wins. A substring is only accepted when it points at one
+ * target: "Allow" must never land on "Don't allow".
+ */
+function pickByLabel<T>(
+  items: T[],
+  labels: (item: T) => string[],
+  target: (item: T) => T | undefined,
+  position: (item: T) => string,
+  label: string,
+): T | undefined {
+  const needle = normalizeLabel(label);
+  const matching = (test: (s: string) => boolean) => items.filter((i) => labels(i).some((l) => test(normalizeLabel(l))));
+  const targetsOf = (found: T[]) => {
+    const unique = new Map<string, T>();
+    for (const item of found) {
+      const t = target(item);
+      if (t && !unique.has(position(t))) unique.set(position(t), t);
+    }
+    return [...unique.values()];
+  };
+
+  const exact = matching((s) => s === needle);
+  if (exact.length > 0) {
+    // An item that is itself the target beats one that needs an ancestor.
+    return targetsOf([...exact].sort((a, b) => Number(target(b) === b) - Number(target(a) === a)))[0];
+  }
+  const asksForNegative = NEGATION.test(needle);
+  const partial = matching((s) => s.includes(needle) && (asksForNegative || !NEGATION.test(s)));
+  const targets = targetsOf(partial);
+  if (targets.length > 1) {
+    const names = partial.map((i) => `"${labels(i).find(Boolean)}"`).join(", ");
+    throw new Error(`"${label}" matches several elements: ${names}. Pass the exact label.`);
+  }
+  return targets[0];
 }
 
 /**
- * Case-insensitive substring match on visible text or accessibility label.
- * Tries a node that's directly clickable and carries the text itself first
- * (a plain button). Falls back to walking up to the smallest clickable
- * ancestor by bounds-containment — Android's standard list-row pattern (a
- * ListView "container" handles the click, the visible text sits in a
- * non-clickable child TextView) means the two are very often different
- * nodes; found live against a real account picker, not assumed.
+ * Matches visible text or accessibility label. A matching node that isn't
+ * clickable resolves to its smallest clickable ancestor by bounds containment —
+ * Android's list-row pattern, found live against a real account picker.
  */
 export function findTappableNode(nodes: UiNode[], label: string): UiNode | undefined {
-  const needle = label.toLowerCase();
-
-  const direct = nodes.find((n) => n.clickable && textMatches(n, needle));
-  if (direct) return direct;
-
-  const match = nodes.find((n) => textMatches(n, needle));
-  const matchBounds = match && parseBounds(match.bounds);
-  if (!matchBounds) return undefined;
-
-  let best: UiNode | undefined;
-  let bestArea = Infinity;
-  for (const n of nodes) {
-    if (!n.clickable) continue;
-    const b = parseBounds(n.bounds);
-    if (!b || !contains(b, matchBounds)) continue;
-    const a = area(b);
-    if (a < bestArea) {
-      bestArea = a;
+  const clickableFor = (node: UiNode): UiNode | undefined => {
+    if (node.clickable) return node;
+    const inner = parseBounds(node.bounds);
+    if (!inner) return undefined;
+    let best: UiNode | undefined;
+    let bestArea = Infinity;
+    for (const n of nodes) {
+      const b = n.clickable ? parseBounds(n.bounds) : null;
+      if (!b || !contains(b, inner) || area(b) >= bestArea) continue;
+      bestArea = area(b);
       best = n;
     }
-  }
-  return best;
+    return best;
+  };
+  return pickByLabel(nodes, (n) => [n.text, n.contentDesc], clickableFor, (n) => n.bounds, label);
+}
+
+/** What could have been tapped, for an error that helps. */
+export function tappableLabels(nodes: UiNode[]): string[] {
+  return [...new Set(nodes.filter((n) => n.clickable).map((n) => n.text || n.contentDesc).filter(Boolean))];
 }
 
 /**
@@ -106,19 +147,21 @@ export function findTappableNode(nodes: UiNode[], label: string): UiNode | undef
  * app content, no target-app changes required. Doesn't touch the Dart VM at
  * all, so it can't conflict with a live Marionette session the way Patrol did.
  *
- * Android only for now — iOS needs idb (`idb ui tap`/`describe-all`), not
- * yet wired in; see doc/ for why.
  */
 export async function tapNativeAndroid(
   deviceId: string,
   label: string,
 ): Promise<{ x: number; y: number; matchedLabel: string }> {
   await execFileAsync("adb", ["-s", deviceId, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"]);
-  const { stdout: xml } = await execFileAsync("adb", ["-s", deviceId, "shell", "cat", "/sdcard/window_dump.xml"]);
+  const { stdout: xml } = await execFileAsync("adb", ["-s", deviceId, "shell", "cat", "/sdcard/window_dump.xml"], DUMP);
 
   const node = findTappableNode(parseUiNodes(xml), label);
   if (!node) {
-    throw new Error(`No tappable native element matching "${label}" found on screen.`);
+    const labels = tappableLabels(parseUiNodes(xml));
+    throw new Error(
+      `No tappable native element matching "${label}" found on screen.` +
+        (labels.length > 0 ? ` Tappable labels: ${labels.join(", ")}.` : ""),
+    );
   }
   const center = centerOf(node.bounds);
   if (!center) {
@@ -142,8 +185,7 @@ export async function tapNativeAndroid(
 //
 // Requires `idb` on PATH (deliberately not hardcoded to any one install
 // method — pip, pipx, or brew's facebook/fb/idb-cli all put it on PATH) and
-// idb_companion running for the target simulator, which this connects to
-// on demand rather than assuming it's already up.
+// idb_companion for the target simulator: started on demand, one port each.
 
 const IDB_BIN = "idb";
 
@@ -164,25 +206,69 @@ export function parseIosUiNodes(json: string): IosUiNode[] {
   });
 }
 
-function centerOfFrame(frame: NonNullable<IosUiNode["frame"]>): { x: number; y: number } {
+export function centerOfFrame(frame: NonNullable<IosUiNode["frame"]>): { x: number; y: number } {
   return { x: Math.round(frame.x + frame.width / 2), y: Math.round(frame.y + frame.height / 2) };
 }
 
 export function findIosNode(nodes: IosUiNode[], label: string): IosUiNode | undefined {
-  const needle = label.toLowerCase();
-  return nodes.find((n) => n.enabled && n.label.toLowerCase().includes(needle));
+  return pickByLabel(
+    nodes.filter((n) => n.enabled),
+    (n) => [n.label],
+    (n) => n,
+    (n) => JSON.stringify(n.frame),
+    label,
+  );
 }
 
-/** Connects the idb CLI to a running companion for this simulator, starting one if none is up yet. Idempotent — safe to call before every tap. */
+const IDB_MISSING =
+  "tap_native on iOS needs idb, which is not installed: `brew install facebook/fb/idb-companion` and `pipx install fb-idb`.";
+
+/** Companions we started, by simulator, so we can stop them again. */
+const companions = new Map<string, ChildProcess>();
+
+export function stopIdbCompanion(udid?: string): void {
+  for (const [id, companion] of companions) {
+    if (udid && id !== udid) continue;
+    companion.kill();
+    companions.delete(id);
+  }
+}
+
+const freePort = () =>
+  new Promise<number>((resolve, reject) => {
+    const server = createServer().on("error", reject);
+    server.listen(0, () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+
+/** Connects idb to this simulator's companion, starting one on its own port if needed. */
 async function ensureIdbConnected(udid: string): Promise<void> {
-  const { stdout } = await execFileAsync(IDB_BIN, ["list-targets"]).catch(() => ({ stdout: "" }));
+  const { stdout } = await execFileAsync(IDB_BIN, ["list-targets"]).catch((err: NodeJS.ErrnoException) => {
+    throw err.code === "ENOENT" ? new Error(IDB_MISSING) : err;
+  });
   const line = stdout.split("\n").find((l) => l.includes(udid));
   if (line && !line.includes("No Companion Connected")) return;
 
-  const companion = spawn("idb_companion", ["--udid", udid], { detached: true, stdio: "ignore" });
+  stopIdbCompanion(udid);
+  const port = await freePort();
+  const companion = spawn("idb_companion", ["--udid", udid, "--grpc-port", String(port)], { stdio: "ignore" });
   companion.unref();
-  await new Promise((r) => setTimeout(r, 3000));
-  await execFileAsync(IDB_BIN, ["connect", "localhost", "10882"]);
+  companion.on("error", () => {}); // missing binary: reported below
+  companions.set(udid, companion);
+
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      await execFileAsync(IDB_BIN, ["connect", "localhost", String(port)]);
+      return;
+    } catch (err) {
+      if (companion.pid === undefined) throw new Error(IDB_MISSING);
+      if (Date.now() >= deadline) throw err;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
 }
 
 export async function tapNativeIos(
@@ -191,7 +277,7 @@ export async function tapNativeIos(
 ): Promise<{ x: number; y: number; matchedLabel: string }> {
   await ensureIdbConnected(udid);
 
-  const { stdout: json } = await execFileAsync(IDB_BIN, ["ui", "describe-all", "--udid", udid]);
+  const { stdout: json } = await execFileAsync(IDB_BIN, ["ui", "describe-all", "--udid", udid], DUMP);
   const node = findIosNode(parseIosUiNodes(json), label);
   if (!node || !node.frame) {
     throw new Error(
@@ -204,43 +290,4 @@ export async function tapNativeIos(
 
   await execFileAsync(IDB_BIN, ["ui", "tap", String(center.x), String(center.y), "--udid", udid]);
   return { x: center.x, y: center.y, matchedLabel: label };
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  // Case 1: a plain button — text and clickable on the same node.
-  const buttonXml =
-    '<hierarchy><node text="" class="a" bounds="[0,0][1080,2400]">' +
-    '<node text="Allow" class="b" clickable="true" bounds="[100,200][300,260]" />' +
-    '<node text="Deny" content-desc="" class="c" clickable="true" bounds="[400,200][600,260]" />' +
-    "</node></hierarchy>";
-  const buttonMatch = findTappableNode(parseUiNodes(buttonXml), "allow");
-  assert.strictEqual(buttonMatch?.text, "Allow");
-  assert.deepStrictEqual(centerOf(buttonMatch.bounds), { x: 200, y: 230 });
-
-  // Case 2: Android's list-row pattern — text sits in a non-clickable child,
-  // the clickable "container" ancestor has no text of its own. Modeled
-  // directly on the real account-picker dump this was found against, plus a
-  // second, larger clickable ancestor further up that must NOT be picked.
-  const rowXml =
-    '<hierarchy><node text="" class="root" clickable="false" bounds="[0,0][720,2400]">' +
-    '<node text="" class="scrollview" clickable="true" bounds="[0,400][720,2000]">' +
-    '<node text="" class="container" resource-id="container" clickable="true" bounds="[48,500][672,628]">' +
-    '<node text="Shaheer Project" class="name" clickable="false" bounds="[161,528][352,568]" />' +
-    '<node text="shaheerprojectsflutter@gmail.com" class="email" clickable="false" bounds="[161,570][450,600]" />' +
-    "</node></node></node></hierarchy>";
-  const rowMatch = findTappableNode(parseUiNodes(rowXml), "Shaheer Project");
-  assert.strictEqual(rowMatch?.text, "", "should tap the clickable container, not the text node itself");
-  assert.deepStrictEqual(rowMatch && parseBounds(rowMatch.bounds), { x1: 48, y1: 500, x2: 672, y2: 628 });
-
-  // iOS: label sits directly on the node, modeled on the real
-  // ASWebAuthenticationSession sheet ({"AXLabel": "Continue", ...}).
-  const iosJson = JSON.stringify([
-    { AXLabel: "Cancel", frame: { x: 100, y: 400, width: 120, height: 50 }, enabled: true },
-    { AXLabel: "Continue", frame: { x: 300, y: 400, width: 120, height: 50 }, enabled: true },
-  ]);
-  const iosMatch = findIosNode(parseIosUiNodes(iosJson), "continue");
-  assert.strictEqual(iosMatch?.label, "Continue");
-  assert.deepStrictEqual(iosMatch.frame && centerOfFrame(iosMatch.frame), { x: 360, y: 425 });
-
-  console.log("native-tap self-check passed");
 }

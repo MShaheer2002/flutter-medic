@@ -18,16 +18,27 @@ export async function getAndroidApplicationId(appPath: string): Promise<string> 
   for (const candidate of candidates) {
     const gradle = await readFile(join(appPath, candidate), "utf-8").catch(() => null);
     if (gradle === null) continue;
-    const match = gradle.match(/applicationId\s*=?\s*"([^"]+)"/);
+    const match = gradle.match(/applicationId\s*=?\s*["']([^"']+)["']/);
     if (match) return match[1];
   }
   throw new Error(`Could not find applicationId in ${appPath}/android/app/build.gradle(.kts)`);
 }
 
+/** What logcat -T accepts: "MM-DD HH:MM:SS.mmm". */
+const LOGCAT_TIME = /^\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}$/;
+
+/** Millisecond precision when the device's `date` can do it; whole seconds otherwise (never a garbled marker). */
+export function normalizeLogMarker(withMillis: string, seconds: string): string {
+  const precise = withMillis.trim();
+  if (LOGCAT_TIME.test(precise)) return precise;
+  return `${seconds.trim()}.000`;
+}
+
 /** Captures the device's current time, in the format `adb logcat -T` expects. */
 export async function captureLogMarker(deviceId: string): Promise<string> {
-  const { stdout } = await execFileAsync("adb", ["-s", deviceId, "shell", "date '+%m-%d %H:%M:%S.000'"]);
-  return stdout.trim();
+  const date = (format: string) => execFileAsync("adb", ["-s", deviceId, "shell", `date '+${format}'`]).then((r) => r.stdout, () => "");
+  const [precise, seconds] = await Promise.all([date("%m-%d %H:%M:%S.%3N"), date("%m-%d %H:%M:%S")]);
+  return normalizeLogMarker(precise, seconds);
 }
 
 /**
@@ -42,14 +53,15 @@ export async function readFlutterLogSince(
   deviceId: string,
   applicationId: string,
   marker: string,
+  knownPid?: number,
 ): Promise<string> {
-  let pid: string | undefined;
+  // The process we launched, in case it has just died: pidof then finds nothing.
+  let pid: string | undefined = knownPid ? String(knownPid) : undefined;
   try {
     const { stdout } = await execFileAsync("adb", ["-s", deviceId, "shell", `pidof ${applicationId}`]);
-    pid = stdout.trim().split(/\s+/)[0];
+    pid = stdout.trim().split(/\s+/)[0] || pid; // a restarted app has a new one
   } catch {
-    // Process not found — likely crashed hard enough to lose its PID entirely.
-    // Fall through and read unscoped; still timestamp-bounded.
+    // Process not found — it may have crashed: keep the PID we launched it with.
   }
 
   // "-v epoch" prefixes each line with a raw epoch-seconds timestamp instead
@@ -59,6 +71,6 @@ export async function readFlutterLogSince(
   const args = ["-s", deviceId, "logcat", "-v", "epoch", "-d", "-T", marker, "-s", "flutter:E"];
   if (pid) args.push("--pid", pid);
 
-  const { stdout } = await execFileAsync("adb", args);
+  const { stdout } = await execFileAsync("adb", args, { maxBuffer: 64 * 1024 * 1024 });
   return stdout.trim();
 }

@@ -18,7 +18,7 @@ export function detectMissingExpectedElement(
   interactiveElementsText: string,
   expectedElementKey: string,
 ): AnomalySignal | null {
-  if (interactiveElementsText.includes(`"${expectedElementKey}"`)) {
+  if (interactiveElementsText.includes(`Key: "${expectedElementKey}"`)) {
     return null;
   }
   return {
@@ -29,12 +29,15 @@ export function detectMissingExpectedElement(
 
 /** Flags any runtime exception Dart MCP's VM service connection has captured. */
 export function detectRuntimeException(runtimeErrorsText: string): AnomalySignal | null {
-  if (runtimeErrorsText.trim().toLowerCase() === "no runtime errors found.") {
+  const text = runtimeErrorsText.trim();
+  if (text === "" || /^no runtime errors found/i.test(text)) {
     return null;
   }
+  // Dart MCP dumps each error as a map full of internal ids; the message is its ErrorSummary.
+  const messages = [...text.matchAll(/description: ((?:(?!description: ).)*?), type: ErrorSummary/gs)].map((m) => m[1].trim());
   return {
     rule: "runtime-exception",
-    description: `A runtime exception was detected: ${runtimeErrorsText.slice(0, 500)}`,
+    description: `A runtime exception was detected: ${messages.length > 0 ? [...new Set(messages)].join(" | ") : text}`.slice(0, 500),
   };
 }
 

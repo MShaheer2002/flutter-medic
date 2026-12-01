@@ -1,6 +1,6 @@
 {
   "name": "flutter-medic",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "MCP orchestration layer that lets AI coding agents autonomously investigate, reproduce, and report bugs in Flutter apps on real devices.",
   "type": "module",
   "main": "dist/index.js",
@@ -8,7 +8,8 @@
     "flutter-medic": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.test.*"
   ],
   "keywords": [
     "flutter",
@@ -27,7 +28,8 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "investigate": "npm run build && node dist/investigate.js"
+    "investigate": "npm run build && node dist/investigate.js",
+    "test": "tsc && node --test \"dist/**/*.test.js\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

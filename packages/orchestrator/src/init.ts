@@ -34,12 +34,13 @@ async function commandExists(command: string, args: string[]): Promise<boolean> 
   }
 }
 
-async function findFlutterProjectRoot(startDir: string): Promise<string> {
+export async function findFlutterProjectRoot(startDir: string): Promise<string> {
   let dir = startDir;
   while (true) {
     try {
       const content = await readFile(join(dir, "pubspec.yaml"), "utf-8");
-      if (/^\s*flutter\s*:/m.test(content)) return dir;
+      // A Flutter app depends on the SDK package; a top-level `flutter:` section alone proves nothing.
+      if (/^[ \t]+flutter:[ \t]*\r?\n[ \t]+sdk:[ \t]*flutter\b/m.test(content)) return dir;
     } catch {
       // no pubspec.yaml here — keep looking upward
     }
@@ -102,7 +103,8 @@ async function registerCursor(): Promise<RegisterResult> {
 /** `dart pub global activate` is idempotent — re-running init on an already-set-up machine is a safe no-op. */
 async function ensureMarionetteMcpInstalled(): Promise<RegisterResult> {
   try {
-    await execFileAsync("dart", ["pub", "global", "activate", "marionette_mcp"]);
+    // The range the bridge (^0.1.2) is built against: a newer Marionette refuses to connect to it.
+    await execFileAsync("dart", ["pub", "global", "activate", "marionette_mcp", "^0.7.0"]);
     return { ok: true, detail: "device bridge installed/up to date" };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -110,29 +112,37 @@ async function ensureMarionetteMcpInstalled(): Promise<RegisterResult> {
   }
 }
 
+const BRIDGE_VERSION = "^0.1.2";
+
 /**
  * Depends on flutter_medic_bridge (our own thin wrapper around
  * marionette_flutter, published separately) rather than marionette_flutter
  * directly, so the target app's own pubspec.yaml/main.dart never say
- * "marionette" — the only two files a developer would ever actually open.
- * Added under `dependencies`, not `dev_dependencies`: it's imported from
- * main.dart, real app source, not test-only code — confirmed live via
- * `flutter analyze`, which flags a dev_dependency imported from lib/ with
- * the `depend_on_referenced_packages` lint.
+ * "marionette". Under `dependencies`, not `dev_dependencies`: it's imported from
+ * main.dart, real app source (`flutter analyze` flags a dev_dependency imported
+ * from lib/). Edits only a pubspec shaped the usual way, and says so otherwise.
  */
-async function ensureBridgeInPubspec(root: string): Promise<RegisterResult> {
+export async function ensureBridgeInPubspec(root: string): Promise<RegisterResult> {
   const pubspecPath = join(root, "pubspec.yaml");
   const content = await readFile(pubspecPath, "utf-8");
 
-  if (/^\s*flutter_medic_bridge\s*:/m.test(content)) {
+  const existing = content.match(/^([ \t]*flutter_medic_bridge:[ \t]*)(\S+)[ \t]*$/m);
+  if (existing) {
+    // Older constraints cannot connect to the Marionette that init installs.
+    if (/^\^?0\.1\.[01]$/.test(existing[2])) {
+      await writeFile(pubspecPath, content.replace(existing[0], `${existing[1]}${BRIDGE_VERSION}`), "utf-8");
+      return { ok: true, detail: `updated flutter_medic_bridge ${existing[2]} -> ${BRIDGE_VERSION} in pubspec.yaml` };
+    }
     return { ok: true, detail: "already in pubspec.yaml" };
   }
+  if (/^[ \t]*flutter_medic_bridge:/m.test(content)) return { ok: true, detail: "already in pubspec.yaml" };
 
-  const patched = /^dependencies:\s*$/m.test(content)
-    ? content.replace(/^dependencies:\s*$/m, "dependencies:\n  flutter_medic_bridge: ^0.1.0")
-    : content.trimEnd() + "\n\ndependencies:\n  flutter_medic_bridge: ^0.1.0\n";
-
-  await writeFile(pubspecPath, patched, "utf-8");
+  const header = /^dependencies:[ \t]*(#.*)?$/gm;
+  const found = [...content.matchAll(header)];
+  if (found.length !== 1 || /^dependencies:[ \t]*[{\[]/m.test(content)) {
+    return { ok: false, detail: "pubspec.yaml has no plain `dependencies:` section to add to" };
+  }
+  await writeFile(pubspecPath, content.replace(header, (line) => `${line}\n  flutter_medic_bridge: ${BRIDGE_VERSION}`), "utf-8");
   return { ok: true, detail: "added flutter-medic's device bridge to pubspec.yaml" };
 }
 
@@ -147,7 +157,7 @@ async function ensureBridgeInPubspec(root: string): Promise<RegisterResult> {
  * so this can't change production behavior. Anything that doesn't match this
  * exact shape falls back to manual instructions rather than guessing.
  */
-async function patchMainDart(root: string): Promise<RegisterResult> {
+export async function patchMainDart(root: string): Promise<RegisterResult> {
   const mainDartPath = join(root, "lib", "main.dart");
   let content: string;
   try {
@@ -182,13 +192,13 @@ async function patchMainDart(root: string): Promise<RegisterResult> {
   if (!patched.includes("package:flutter/foundation.dart")) {
     imports.push(`import 'package:flutter/foundation.dart';`);
   }
-  const importLines = [...patched.matchAll(/^import\s+['"][^'"]+['"];?\s*$/gm)];
+  // Whole directives, up to the ";" — `show`/`hide`/`if` can span lines.
+  const importLines = [...patched.matchAll(/^import\s+['"][^'"]+['"][^;]*;(?:[ \t]*\/\/[^\n]*)?/gm)];
   if (importLines.length > 0) {
     const last = importLines[importLines.length - 1];
     const at = last.index! + last[0].length;
     const rest = patched.slice(at);
-    const separator = rest.startsWith("\n\n") ? "\n" : "\n\n";
-    patched = patched.slice(0, at) + "\n" + imports.join("\n") + separator + rest.replace(/^\n+/, "");
+    patched = patched.slice(0, at) + "\n" + imports.join("\n") + "\n\n" + rest.replace(/^\n+/, "");
   } else {
     patched = imports.join("\n") + "\n\n" + patched;
   }
@@ -236,35 +246,52 @@ const AGENTS: AgentSpec[] = [
   },
 ];
 
+/** "a"/"all", or numbers such as "1,3" that all exist. Anything else is not a choice (null). */
+export function chooseAgents(detected: AgentSpec[], answer: string): AgentSpec[] | null {
+  const text = answer.trim().toLowerCase();
+  if (text === "a" || text === "all") return detected;
+  const picks = text.split(",").map((s) => detected[parseInt(s.trim(), 10) - 1]);
+  return text !== "" && picks.every((p) => p !== undefined) ? [...new Set(picks)] : null;
+}
+
+export interface InitFlags {
+  /** Names of the agents to register with (--agent=claude), or all of them (--all). */
+  agents: string[];
+  all: boolean;
+}
+
 /**
- * With more than one agent detected, ask which to register with rather than
- * silently registering all of them — found live (a real user's own report):
- * detecting three agents and registering all three without asking is
- * surprising, not helpful, if the user only actually uses one of them.
- * Auto-proceeds without asking when there's exactly one candidate — nothing
- * to actually choose between.
+ * With more than one agent detected, never register them all by surprise: take
+ * --agent/--all, else ask (again, until the answer is understood) — and refuse
+ * outright when there is nobody to ask.
  */
-async function promptForAgents(detected: AgentSpec[]): Promise<AgentSpec[]> {
+async function selectAgents(detected: AgentSpec[], flags: InitFlags): Promise<AgentSpec[]> {
+  if (flags.all) return detected;
+  if (flags.agents.length > 0) {
+    const chosen = detected.filter((a) => flags.agents.some((name) => a.name.toLowerCase().includes(name.toLowerCase())));
+    if (chosen.length === 0) {
+      throw new Error(`None of --agent=${flags.agents.join(",")} matches the agents found: ${detected.map((a) => a.name).join(", ")}.`);
+    }
+    return chosen;
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      `Several agents found (${detected.map((a) => a.name).join(", ")}) and no one to ask: pass --agent=<name> (repeatable) or --all.`,
+    );
+  }
   console.log("\nMultiple AI agents found. Register flutter-medic with which one(s)?");
   detected.forEach((agent, i) => console.log(`  [${i + 1}] ${agent.name}`));
   console.log("  [a] All");
-
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = (await rl.question('Choose (e.g. "1", "1,3", or "a"): ')).trim().toLowerCase();
-  rl.close();
-
-  if (answer === "a" || answer === "all" || answer === "") return detected;
-
-  const chosen = answer
-    .split(",")
-    .map((s) => detected[parseInt(s.trim(), 10) - 1])
-    .filter((agent): agent is AgentSpec => agent !== undefined);
-
-  if (chosen.length === 0) {
-    console.log("No valid selection understood — registering with all detected agents.");
-    return detected;
+  try {
+    for (;;) {
+      const chosen = chooseAgents(detected, await rl.question('Choose (e.g. "1", "1,3", or "a"): '));
+      if (chosen) return chosen;
+      console.log("Not understood — try again.");
+    }
+  } finally {
+    rl.close();
   }
-  return chosen;
 }
 
 /**
@@ -276,7 +303,7 @@ async function promptForAgents(detected: AgentSpec[]): Promise<AgentSpec[]> {
  * installed, and never silently overwrites a config file it can't safely
  * parse.
  */
-export async function runInit(projectPath: string = process.cwd()): Promise<void> {
+export async function runInit(projectPath: string = process.cwd(), flags: InitFlags = { agents: [], all: false }): Promise<void> {
   const root = await findFlutterProjectRoot(projectPath);
   console.log(`Flutter project found: ${root}`);
 
@@ -305,7 +332,7 @@ export async function runInit(projectPath: string = process.cwd()): Promise<void
   }
 
   console.log(`Found: ${detected.map((a) => a.name).join(", ")}`);
-  const toRegister = detected.length === 1 ? detected : await promptForAgents(detected);
+  const toRegister = detected.length === 1 ? detected : await selectAgents(detected, flags);
 
   let anyRegistered = false;
   for (const agent of toRegister) {

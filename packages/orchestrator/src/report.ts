@@ -1,5 +1,6 @@
 import type { AnomalySignal } from "./anomaly-detection.js";
 import { buildTimeline } from "./log-correlation.js";
+import type { FlowResult } from "./flow.js";
 import type { ReproductionResult, RunResult } from "./reproduction.js";
 
 const RULE_LABELS: Record<string, string> = {
@@ -7,6 +8,8 @@ const RULE_LABELS: Record<string, string> = {
   "runtime-exception": "Runtime exception",
   "native-log-exception": "Native log exception (logcat)",
   "baseline-drift": "Baseline drift",
+  "step-failed": "Step could not be performed",
+  "wait-timeout": "Waited for something that never appeared",
 };
 
 function dedupeSignals(runs: RunResult[]): { signal: AnomalySignal; count: number }[] {
@@ -32,13 +35,20 @@ export function generateReport(result: ReproductionResult, goal?: string): strin
   const lines: string[] = [];
   lines.push(`# ${goal ?? "Investigation report"}`);
   lines.push("");
+  const { reproductionCount: count, reproductionRuns: total } = result;
   lines.push(
-    result.verdict === "confirmed"
-      ? `**Confirmed** — anomaly reproduced in ${result.reproductionCount}/${result.reproductionRuns} runs.`
-      : `**Not reproduced** — anomaly detected in only ${result.reproductionCount}/${result.reproductionRuns} runs (inconsistent, not confirmed).`,
+    {
+      confirmed: `**Confirmed** — the same anomaly reproduced in ${count}/${total} runs.`,
+      "not-reproduced": `**Not reproduced** — no single anomaly appeared in all runs (most frequent: ${count}/${total}).`,
+      inconclusive: "**Inconclusive** — an interaction step failed in at least one run, so nothing is proven either way.",
+    }[result.verdict],
   );
   lines.push("");
 
+  const driftOnly = result.verdict === "not-reproduced" && result.runs.some((r) => r.signals.some((s) => s.rule === "baseline-drift"));
+  if (driftOnly) {
+    lines.push("The screen differs from its baseline. That is not counted as a bug on its own: if the change is intended, call reset_baseline.", "");
+  }
   const signals = dedupeSignals(result.runs);
   if (signals.length === 0) {
     lines.push("No anomalies detected in any run.");
@@ -64,5 +74,32 @@ export function generateReport(result: ReproductionResult, goal?: string): strin
     for (const entry of timeline) lines.push(`- ${entry}`);
   }
 
+  return lines.join("\n");
+}
+
+/** The same summary for a flow across apps: findings name the app, and the timeline interleaves them. */
+export function generateFlowReport(result: FlowResult, goal?: string): string {
+  const lines = [`# ${goal ?? "Flow report"}`, ""];
+  const { reproductionCount: count, reproductionRuns: total } = result;
+  lines.push(
+    {
+      confirmed: `**Confirmed** — the same finding, in the same app, in ${count}/${total} runs.`,
+      "not-reproduced": `**Not reproduced** — no single finding appeared in all runs (most frequent: ${count}/${total}).`,
+      inconclusive: "**Inconclusive** — a step failed in at least one run, so nothing is proven either way.",
+    }[result.verdict],
+    "",
+  );
+
+  const found = new Map<string, { description: string; runs: number }>();
+  for (const run of result.runs) {
+    for (const { rule, description } of run.signals) {
+      const key = `${rule}:${description}`;
+      found.set(key, { description: `${RULE_LABELS[rule.split("@")[0]] ?? rule}: ${description}`, runs: (found.get(key)?.runs ?? 0) + 1 });
+    }
+  }
+  if (found.size === 0) return [...lines, "No anomalies detected in any run."].join("\n");
+  lines.push("## Findings", "");
+  for (const { description, runs } of found.values()) lines.push(`- (${runs}/${total} runs) ${description}`);
+  if (result.timeline.length > 0) lines.push("", "## Timeline (all apps, on one clock)", "", ...result.timeline.map((t) => `- ${t}`));
   return lines.join("\n");
 }

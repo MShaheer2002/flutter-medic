@@ -28,57 +28,49 @@ export interface DetectedDevice {
   isSimulator: boolean;
 }
 
-interface FlutterDevice {
+export interface FlutterDevice {
   id: string;
   name: string;
   targetPlatform: string;
   emulator: boolean;
 }
 
-function toDetectedDevice(d: FlutterDevice): DetectedDevice {
-  return {
-    id: d.id,
-    name: d.name,
-    platform: d.targetPlatform.startsWith("ios") ? "ios" : "android",
-    isSimulator: d.emulator,
-  };
-}
-
 /**
- * Resolves the device to target. If `deviceId` is given, looks it up (so the
- * platform is always known — never assumed) and errors if it's not
- * currently connected. If omitted, auto-detects: a physical Android device,
- * or an iOS device/simulator (Phase 5, §13 — "simulator first, physical
- * device later", so iOS simulators are allowed candidates same as physical;
- * Android keeps its original physical-only scope from Phase 1, §12).
- * Errors clearly rather than guessing on zero or multiple matches — picking
- * the wrong device silently is worse than asking the caller to be explicit.
+ * Picks the device to target from `flutter devices`. Only Android and the iOS
+ * Simulator are supported, and it errors rather than guessing between several.
  */
-export async function resolveDevice(deviceId?: string): Promise<DetectedDevice> {
-  const { stdout } = await execFileAsync(FLUTTER_BIN, ["devices", "--machine"]);
-  const devices: FlutterDevice[] = JSON.parse(stdout);
+export function pickDevice(devices: FlutterDevice[], deviceId?: string, busy = new Set<string>()): DetectedDevice {
+  const platformOf = (d: FlutterDevice): DevicePlatform | null =>
+    d.targetPlatform.startsWith("android") ? "android" : d.targetPlatform.startsWith("ios") ? "ios" : null;
+  const unsupported = (d: FlutterDevice): string | null => {
+    if (platformOf(d) === null) return `${d.name} (${d.targetPlatform}) is not supported: only Android and the iOS Simulator are.`;
+    if (platformOf(d) === "ios" && !d.emulator) return `${d.name} is a physical iPhone, which is not supported yet. Use an iOS Simulator.`;
+    return null;
+  };
+  const detected = (d: FlutterDevice): DetectedDevice => ({ id: d.id, name: d.name, platform: platformOf(d)!, isSimulator: d.emulator });
 
   if (deviceId) {
     const match = devices.find((d) => d.id === deviceId);
-    if (!match) {
-      throw new Error(`Device "${deviceId}" not found among currently connected devices.`);
-    }
-    return toDetectedDevice(match);
+    if (!match) throw new Error(`Device "${deviceId}" not found among currently connected devices.`);
+    const reason = unsupported(match);
+    if (reason) throw new Error(reason);
+    return detected(match);
   }
 
-  const candidates = devices.filter(
-    (d) => (d.targetPlatform.startsWith("android") && !d.emulator) || d.targetPlatform.startsWith("ios"),
-  );
-
+  const usable = devices.filter((d) => unsupported(d) === null);
+  const candidates = usable.filter((d) => !busy.has(d.id));
   if (candidates.length === 0) {
-    throw new Error(
-      "No physical Android device or iOS device/simulator found. Connect one, boot a simulator, or pass deviceId explicitly.",
-    );
+    if (usable.length > 0) throw new Error("Every connected device already has a session. Boot or connect another.");
+    throw new Error("No Android device/emulator or iOS Simulator found. Connect or boot one, or pass deviceId.");
   }
   if (candidates.length > 1) {
     const list = candidates.map((d) => `${d.id} (${d.name})`).join(", ");
     throw new Error(`Multiple devices found: ${list}. Pass deviceId explicitly to pick one.`);
   }
+  return detected(candidates[0]);
+}
 
-  return toDetectedDevice(candidates[0]);
+export async function resolveDevice(deviceId?: string, busy?: Set<string>): Promise<DetectedDevice> {
+  const { stdout } = await execFileAsync(FLUTTER_BIN, ["devices", "--machine"]);
+  return pickDevice(JSON.parse(stdout), deviceId, busy);
 }
